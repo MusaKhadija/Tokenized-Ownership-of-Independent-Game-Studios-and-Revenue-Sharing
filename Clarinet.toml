@@ -1,44 +1,40 @@
 [project]
-name = "Tokenized-Ownership-of-Independent-Game-Studios-and-Revenue-Sharing"
-description = ""
-authors = []
+name = "tokenized-game-studios"
+description = "Tokenized ownership platform for independent game studios"
+authors = ["Game Studio Tokenization Team"]
 telemetry = false
-cache_dir = "./.cache"
+cache_dir = "./.clarinet"
 
 [contracts.sip-010-trait]
 path = "contracts/sip-010-trait.clar"
-epoch = "latest"
+clarity_version = 2
+epoch = 2.4
 
 [contracts.studio-registry]
 path = "contracts/studio-registry.clar"
-epoch = "latest"
-
-[contracts.ownership-token]
-path = "contracts/ownership-token.clar"
-epoch = "latest"
 clarity_version = 2
-depends_on = ["sip-010-trait"]
-
-[contracts.revenue-distribution]
-path = "contracts/revenue-distribution.clar"
-epoch = "latest"
-
-[contracts.governance]
-path = "contracts/governance.clar"
-epoch = "latest"
+epoch = 2.4
 
 [contracts.compliance]
 path = "contracts/compliance.clar"
-epoch = "latest"
+clarity_version = 2
+epoch = 2.4
+
+[contracts.ownership-token]
+path = "contracts/ownership-token.clar"
+clarity_version = 2
+epoch = 2.4
+depends_on = ["sip-010-trait", "compliance"]
+
+[repl]
+costs = true
+parser_version = 2
 
 [repl.analysis]
 passes = ["check_checker"]
-check_checker = { trusted_sender = false, trusted_caller = false, callee_filter = false }
 
-# Check-checker settings:
-# trusted_sender: if true, inputs are trusted after tx_sender has been checked.
-# trusted_caller: if true, inputs are trusted after contract-caller has been checked.
-# callee_filter: if true, untrusted data may be passed into a private function without a
-# warning, if it gets checked inside. This check will also propagate up to the
-# caller.
-# More informations: https://www.hiro.so/blog/new-safety-checks-in-clarinet
+[repl.analysis.check_checker]
+strict = false
+trusted_sender = false
+trusted_caller = false
+callee_filter = false

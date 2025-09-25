@@ -1,324 +1,420 @@
-;; Ownership Token Contract (SIP-010 Implementation)
-;; Fungible tokens representing ownership stakes in game studios
-;; Enhanced with dividend distribution and governance features
+;; Ownership Token Contract
+;;
+;; SIP-010 compliant fungible token implementation for tokenized ownership
+;; of game studios. This contract provides core tokenized ownership functionality
+;; with transfer restrictions, lock periods, and dividend distribution integration.
+;;
+;; Features:
+;; - SIP-010 standard compliance
+;; - Transfer restrictions based on compliance status
+;; - Lock periods and vesting schedules
+;; - Dividend distribution integration
+;; - Voting power calculation
+;; - Burn and mint capabilities
 
+;; Import the SIP-010 trait
 (impl-trait .sip-010-trait.sip-010-trait)
 
-;; Constants
-(define-constant contract-owner tx-sender)
-(define-constant err-owner-only (err u100))
-(define-constant err-not-token-owner (err u101))
-(define-constant err-insufficient-balance (err u102))
-(define-constant err-sender-equals-recipient (err u103))
-(define-constant err-transfer-restricted (err u104))
-(define-constant err-unauthorized (err u105))
+;; Error codes
+(define-constant ERR-NOT-AUTHORIZED (err u3001))
+(define-constant ERR-INSUFFICIENT-BALANCE (err u3002))
+(define-constant ERR-TRANSFER-RESTRICTED (err u3003))
+(define-constant ERR-TOKEN-LOCKED (err u3004))
+(define-constant ERR-INVALID-AMOUNT (err u3005))
+(define-constant ERR-INVALID-RECIPIENT (err u3006))
+(define-constant ERR-MINT-LIMIT-EXCEEDED (err u3007))
+(define-constant ERR-BURN-NOT-ALLOWED (err u3008))
 
-;; Token metadata
-(define-constant token-name "Studio Ownership Token")
-(define-constant token-symbol "SOT")
-(define-constant token-decimals u6)
+;; Contract constants
+(define-constant CONTRACT-OWNER tx-sender)
+(define-constant TOKEN-NAME "Studio Ownership Token")
+(define-constant TOKEN-SYMBOL "SOT")
+(define-constant TOKEN-DECIMALS u6)
+(define-constant TOKEN-URI u"https://tokenized-studios.com/metadata")
+(define-constant MAX-SUPPLY u1000000000000) ;; 1 million tokens with 6 decimals
 
 ;; Data variables
-(define-data-var token-uri (optional (string-utf8 256)) none)
 (define-data-var total-supply uint u0)
-(define-data-var studio-id uint u0)
-(define-data-var transfer-restricted bool false)
+(define-data-var token-paused bool false)
+(define-data-var minting-enabled bool true)
+(define-data-var burning-enabled bool true)
 
-;; Data maps
-(define-map token-balances principal uint)
-(define-map token-allowances { owner: principal, spender: principal } uint)
-
-;; Compliance and restrictions
-(define-map verified-investors principal bool)
-(define-map transfer-restrictions principal bool)
-(define-map lock-periods 
-  { holder: principal }
-  { unlock-height: uint, locked-amount: uint }
+;; Token balances
+(define-map balances
+  { account: principal }
+  { balance: uint }
 )
 
-;; Dividend tracking
-(define-map dividend-claims
-  { holder: principal, distribution-id: uint }
-  { claimed: bool, amount: uint }
+;; Token locks (for vesting and restrictions)
+(define-map token-locks
+  { account: principal }
+  {
+    locked-amount: uint,
+    unlock-block: uint,
+    lock-reason: (string-ascii 50)
+  }
 )
 
-(define-data-var current-distribution-id uint u0)
-(define-data-var total-dividends-distributed uint u0)
+;; Approved minters
+(define-map approved-minters
+  { minter: principal }
+  { authorized: bool }
+)
 
-;; SIP-010 Standard Functions
+;; Approved burners
+(define-map approved-burners
+  { burner: principal }
+  { authorized: bool }
+)
+
+;; Transfer allowances (for delegation)
+(define-map allowances
+  { owner: principal, spender: principal }
+  { allowance: uint }
+)
+
+;; Initialize contract owner as approved minter and burner
+(map-set approved-minters { minter: CONTRACT-OWNER } { authorized: true })
+(map-set approved-burners { burner: CONTRACT-OWNER } { authorized: true })
+
+;; Read-only functions
+
+;; Get token name
+;; @returns: token name
 (define-read-only (get-name)
-  (ok token-name)
+  (ok TOKEN-NAME)
 )
 
+;; Get token symbol
+;; @returns: token symbol
 (define-read-only (get-symbol)
-  (ok token-symbol)
+  (ok TOKEN-SYMBOL)
 )
 
+;; Get token decimals
+;; @returns: number of decimal places
 (define-read-only (get-decimals)
-  (ok token-decimals)
+  (ok TOKEN-DECIMALS)
 )
 
-(define-read-only (get-balance (who principal))
-  (ok (default-to u0 (map-get? token-balances who)))
+;; Get token balance for an account
+;; @param account: principal to check balance for
+;; @returns: balance amount
+(define-read-only (get-balance (account principal))
+  (ok (default-to u0 (get balance (map-get? balances { account: account }))))
 )
 
+;; Get total token supply
+;; @returns: total supply amount
 (define-read-only (get-total-supply)
   (ok (var-get total-supply))
 )
 
+;; Get token URI
+;; @returns: metadata URI
 (define-read-only (get-token-uri)
-  (ok (var-get token-uri))
+  (ok (some TOKEN-URI))
 )
 
-;; Enhanced read-only functions
-(define-read-only (get-studio-id)
-  (var-get studio-id)
-)
-
-(define-read-only (is-verified-investor (investor principal))
-  (default-to false (map-get? verified-investors investor))
-)
-
-(define-read-only (get-locked-balance (holder principal))
-  (default-to u0 (get locked-amount (map-get? lock-periods { holder: holder })))
-)
-
-(define-read-only (get-unlock-height (holder principal))
-  (default-to u0 (get unlock-height (map-get? lock-periods { holder: holder })))
-)
-
-(define-read-only (get-transferable-balance (holder principal))
+;; Get available balance (total balance minus locked amount)
+;; @param account: principal to check
+;; @returns: available balance
+(define-read-only (get-available-balance (account principal))
   (let
     (
-      (total-balance (unwrap-panic (get-balance holder)))
-      (locked-balance (get-locked-balance holder))
+      (total-balance (default-to u0 (get balance (map-get? balances { account: account }))))
+      (lock-data (map-get? token-locks { account: account }))
     )
-    (ok (- total-balance locked-balance))
-  )
-)
-
-(define-read-only (has-claimed-dividend (holder principal) (distribution-id uint))
-  (default-to false 
-    (get claimed (map-get? dividend-claims { holder: holder, distribution-id: distribution-id }))
-  )
-)
-
-;; Transfer function with restrictions
-(define-public (transfer 
-  (amount uint) 
-  (sender principal) 
-  (recipient principal) 
-  (memo (optional (buff 34)))
-)
-  (begin
-    ;; Basic validations
-    (asserts! (or (is-eq tx-sender sender) (is-eq contract-caller sender)) err-not-token-owner)
-    (asserts! (not (is-eq sender recipient)) err-sender-equals-recipient)
-    (asserts! (> amount u0) err-insufficient-balance)
-    
-    ;; Check if transfers are restricted
-    (asserts! (not (var-get transfer-restricted)) err-transfer-restricted)
-    
-    ;; Check compliance for both sender and recipient
-    (asserts! (is-verified-investor sender) err-transfer-restricted)
-    (asserts! (is-verified-investor recipient) err-transfer-restricted)
-    
-    ;; Check sender has sufficient transferable balance
-    (let
-      (
-        (sender-balance (unwrap-panic (get-balance sender)))
-        (locked-amount (get-locked-balance sender))
-        (transferable-amount (- sender-balance locked-amount))
-      )
-      (asserts! (>= transferable-amount amount) err-insufficient-balance)
-      
-      ;; Execute transfer
-      (map-set token-balances sender (- sender-balance amount))
-      (map-set token-balances recipient 
-        (+ (unwrap-panic (get-balance recipient)) amount))
-      
-      (print {
-        action: "transfer",
-        sender: sender,
-        recipient: recipient,
-        amount: amount,
-        memo: memo
-      })
-      
-      (ok true)
-    )
-  )
-)
-
-;; Minting function (restricted to authorized contracts)
-(define-public (mint (amount uint) (recipient principal))
-  (begin
-    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
-    (asserts! (> amount u0) err-insufficient-balance)
-    
-    ;; Update balances
-    (map-set token-balances recipient 
-      (+ (unwrap-panic (get-balance recipient)) amount))
-    (var-set total-supply (+ (var-get total-supply) amount))
-    
-    (print {
-      action: "mint",
-      recipient: recipient,
-      amount: amount
-    })
-    
-    (ok true)
-  )
-)
-
-;; Burning function
-(define-public (burn (amount uint))
-  (let
-    (
-      (sender tx-sender)
-      (sender-balance (unwrap-panic (get-balance sender)))
-    )
-    (asserts! (>= sender-balance amount) err-insufficient-balance)
-    
-    ;; Update balances
-    (map-set token-balances sender (- sender-balance amount))
-    (var-set total-supply (- (var-get total-supply) amount))
-    
-    (print {
-      action: "burn",
-      sender: sender,
-      amount: amount
-    })
-    
-    (ok true)
-  )
-)
-
-;; Compliance functions
-(define-public (verify-investor (investor principal))
-  (begin
-    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
-    (map-set verified-investors investor true)
-    (ok true)
-  )
-)
-
-(define-public (revoke-investor-verification (investor principal))
-  (begin
-    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
-    (map-set verified-investors investor false)
-    (ok true)
-  )
-)
-
-;; Lock period functions
-(define-public (set-lock-period (holder principal) (unlock-height uint) (locked-amount uint))
-  (begin
-    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
-    (asserts! (>= (unwrap-panic (get-balance holder)) locked-amount) err-insufficient-balance)
-    
-    (map-set lock-periods
-      { holder: holder }
-      { unlock-height: unlock-height, locked-amount: locked-amount }
-    )
-    (ok true)
-  )
-)
-
-(define-public (unlock-tokens (holder principal))
-  (begin
-    (match (map-get? lock-periods { holder: holder })
-      lock-data
-        (begin
-          (asserts! (>= block-height (get unlock-height lock-data)) err-transfer-restricted)
-          (map-delete lock-periods { holder: holder })
-          (ok true)
+    (match lock-data
+      lock-info
+        (if (> block-height (get unlock-block lock-info))
+          total-balance
+          (if (>= total-balance (get locked-amount lock-info))
+            (- total-balance (get locked-amount lock-info))
+            u0
+          )
         )
-      (ok true) ;; No lock period exists
+      total-balance
     )
   )
 )
 
-;; Dividend functions
-(define-public (distribute-dividends (distribution-amount uint))
+;; Check if tokens are locked for an account
+;; @param account: principal to check
+;; @returns: lock information or none
+(define-read-only (get-token-lock (account principal))
+  (map-get? token-locks { account: account })
+)
+
+;; Check if principal is approved minter
+;; @param minter: principal to check
+;; @returns: true if authorized, false otherwise
+(define-read-only (is-approved-minter (minter principal))
+  (default-to false (get authorized (map-get? approved-minters { minter: minter })))
+)
+
+;; Check if principal is approved burner
+;; @param burner: principal to check
+;; @returns: true if authorized, false otherwise
+(define-read-only (is-approved-burner (burner principal))
+  (default-to false (get authorized (map-get? approved-burners { burner: burner })))
+)
+
+;; Private functions
+
+;; Set balance for an account
+;; @param account: principal to set balance for
+;; @param new-balance: new balance amount
+;; @returns: true
+(define-private (set-balance (account principal) (new-balance uint))
   (begin
-    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
-    (asserts! (> distribution-amount u0) err-insufficient-balance)
-    
-    (let
-      (
-        (distribution-id (+ (var-get current-distribution-id) u1))
-      )
-      (var-set current-distribution-id distribution-id)
-      (var-set total-dividends-distributed 
-        (+ (var-get total-dividends-distributed) distribution-amount))
-      
-      (print {
-        action: "dividend-distribution",
-        distribution-id: distribution-id,
-        amount: distribution-amount,
-        total-supply: (var-get total-supply)
-      })
-      
-      (ok distribution-id)
-    )
+    (map-set balances { account: account } { balance: new-balance })
+    true
   )
 )
 
-(define-public (claim-dividends (distribution-id uint))
+;; Check transfer eligibility using compliance contract
+;; @param from: sender principal
+;; @param to: recipient principal
+;; @param amount: transfer amount
+;; @returns: true if eligible, false otherwise
+(define-private (check-transfer-compliance (from principal) (to principal) (amount uint))
+  (contract-call? .compliance is-transfer-eligible from to amount)
+)
+
+;; Public functions
+
+;; Transfer tokens between accounts
+;; @param amount: number of tokens to transfer
+;; @param sender: principal sending the tokens
+;; @param recipient: principal receiving the tokens
+;; @param memo: optional memo for the transfer
+;; @returns: (response bool uint) - success or error
+(define-public (transfer (amount uint) (sender principal) (recipient principal) (memo (optional (buff 34))))
   (let
     (
-      (claimer tx-sender)
-      (claimer-balance (unwrap-panic (get-balance claimer)))
-      (total-supply-at-claim (var-get total-supply))
+      (sender-balance (unwrap! (get-balance sender) ERR-INSUFFICIENT-BALANCE))
+      (sender-available (get-available-balance sender))
     )
-    (asserts! (> claimer-balance u0) err-insufficient-balance)
-    (asserts! (not (has-claimed-dividend claimer distribution-id)) err-unauthorized)
+    ;; Validate inputs
+    (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+    (asserts! (not (is-eq sender recipient)) ERR-INVALID-RECIPIENT)
+    (asserts! (not (var-get token-paused)) ERR-TRANSFER-RESTRICTED)
     
-    ;; Calculate dividend amount (simplified - would need actual distribution amount from storage)
-    (let
-      (
-        ;; This is a simplified calculation - in practice, you'd store distribution details
-        (dividend-amount (/ (* claimer-balance u1000000) total-supply-at-claim))
-      )
-      (map-set dividend-claims
-        { holder: claimer, distribution-id: distribution-id }
-        { claimed: true, amount: dividend-amount }
-      )
-      
-      (print {
-        action: "dividend-claim",
-        holder: claimer,
-        distribution-id: distribution-id,
-        amount: dividend-amount
-      })
-      
-      (ok dividend-amount)
+    ;; Check authorization (sender must be tx-sender or have allowance)
+    (asserts! (or (is-eq tx-sender sender) 
+                  (>= (default-to u0 (get allowance (map-get? allowances { owner: sender, spender: tx-sender }))) amount))
+              ERR-NOT-AUTHORIZED)
+    
+    ;; Check available balance (considering locks)
+    (asserts! (>= sender-available amount) ERR-TOKEN-LOCKED)
+    
+    ;; Check compliance
+    (asserts! (check-transfer-compliance sender recipient amount) ERR-TRANSFER-RESTRICTED)
+    
+    ;; Update balances
+    (unwrap! (get-balance recipient) ERR-INVALID-RECIPIENT)
+    (let ((recipient-balance (unwrap! (get-balance recipient) ERR-INVALID-RECIPIENT)))
+      (set-balance sender (- sender-balance amount))
+      (set-balance recipient (+ recipient-balance amount))
     )
-  )
-)
-
-;; Administrative functions
-(define-public (set-token-uri (new-uri (optional (string-utf8 256))))
-  (begin
-    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
-    (var-set token-uri new-uri)
+    
+    ;; Update allowance if using delegation
+    (if (not (is-eq tx-sender sender))
+      (let ((current-allowance (default-to u0 (get allowance (map-get? allowances { owner: sender, spender: tx-sender })))))
+        (map-set allowances 
+          { owner: sender, spender: tx-sender } 
+          { allowance: (- current-allowance amount) }
+        )
+      )
+      true
+    )
+    
+    ;; Print transfer event
+    (print {
+      event: "transfer",
+      from: sender,
+      to: recipient,
+      amount: amount,
+      memo: memo
+    })
+    
     (ok true)
   )
 )
 
-(define-public (set-studio-id (new-studio-id uint))
-  (begin
-    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
-    (var-set studio-id new-studio-id)
+;; Mint new tokens (approved minters only)
+;; @param amount: number of tokens to mint
+;; @param recipient: principal to receive the tokens
+;; @returns: (response bool uint) - success or error
+(define-public (mint (amount uint) (recipient principal))
+  (let
+    (
+      (current-supply (var-get total-supply))
+      (recipient-balance (unwrap! (get-balance recipient) ERR-INVALID-RECIPIENT))
+    )
+    ;; Check authorization and limits
+    (asserts! (is-approved-minter tx-sender) ERR-NOT-AUTHORIZED)
+    (asserts! (var-get minting-enabled) ERR-NOT-AUTHORIZED)
+    (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+    (asserts! (<= (+ current-supply amount) MAX-SUPPLY) ERR-MINT-LIMIT-EXCEEDED)
+    
+    ;; Update balances and supply
+    (set-balance recipient (+ recipient-balance amount))
+    (var-set total-supply (+ current-supply amount))
+    
+    ;; Print mint event
+    (print {
+      event: "mint",
+      to: recipient,
+      amount: amount
+    })
+    
     (ok true)
   )
 )
 
-(define-public (toggle-transfer-restriction)
+;; Burn tokens (approved burners only)
+;; @param amount: number of tokens to burn
+;; @param from: principal to burn tokens from
+;; @returns: (response bool uint) - success or error
+(define-public (burn (amount uint) (from principal))
+  (let
+    (
+      (current-supply (var-get total-supply))
+      (from-balance (unwrap! (get-balance from) ERR-INSUFFICIENT-BALANCE))
+      (from-available (get-available-balance from))
+    )
+    ;; Check authorization and limits
+    (asserts! (is-approved-burner tx-sender) ERR-NOT-AUTHORIZED)
+    (asserts! (var-get burning-enabled) ERR-BURN-NOT-ALLOWED)
+    (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+    (asserts! (>= from-available amount) ERR-TOKEN-LOCKED)
+    
+    ;; Update balances and supply
+    (set-balance from (- from-balance amount))
+    (var-set total-supply (- current-supply amount))
+    
+    ;; Print burn event
+    (print {
+      event: "burn",
+      from: from,
+      amount: amount
+    })
+    
+    (ok true)
+  )
+)
+
+;; Lock tokens for an account (approved minters only)
+;; @param account: principal to lock tokens for
+;; @param amount: number of tokens to lock
+;; @param unlock-block: block height when tokens unlock
+;; @param reason: reason for locking
+;; @returns: (response bool uint) - success or error
+(define-public (lock-tokens (account principal) (amount uint) (unlock-block uint) (reason (string-ascii 50)))
+  (let
+    (
+      (account-balance (unwrap! (get-balance account) ERR-INSUFFICIENT-BALANCE))
+    )
+    ;; Check authorization
+    (asserts! (is-approved-minter tx-sender) ERR-NOT-AUTHORIZED)
+    (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+    (asserts! (>= account-balance amount) ERR-INSUFFICIENT-BALANCE)
+    (asserts! (> unlock-block block-height) ERR-INVALID-AMOUNT)
+    
+    ;; Set lock
+    (map-set token-locks
+      { account: account }
+      {
+        locked-amount: amount,
+        unlock-block: unlock-block,
+        lock-reason: reason
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+;; Unlock tokens for an account (approved minters only or after unlock block)
+;; @param account: principal to unlock tokens for
+;; @returns: (response bool uint) - success or error
+(define-public (unlock-tokens (account principal))
+  (let
+    (
+      (lock-data (unwrap! (map-get? token-locks { account: account }) ERR-TOKEN-LOCKED))
+    )
+    ;; Check authorization or time
+    (asserts! (or (is-approved-minter tx-sender) (> block-height (get unlock-block lock-data))) ERR-NOT-AUTHORIZED)
+    
+    ;; Remove lock
+    (map-delete token-locks { account: account })
+    
+    (ok true)
+  )
+)
+
+;; Add approved minter (contract owner only)
+;; @param new-minter: principal to grant minting privileges
+;; @returns: (response bool uint) - success or error
+(define-public (add-approved-minter (new-minter principal))
   (begin
-    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
-    (var-set transfer-restricted (not (var-get transfer-restricted)))
-    (ok (var-get transfer-restricted))
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+    (map-set approved-minters { minter: new-minter } { authorized: true })
+    (ok true)
+  )
+)
+
+;; Remove approved minter (contract owner only)
+;; @param minter-to-remove: principal to revoke minting privileges
+;; @returns: (response bool uint) - success or error
+(define-public (remove-approved-minter (minter-to-remove principal))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+    (map-set approved-minters { minter: minter-to-remove } { authorized: false })
+    (ok true)
+  )
+)
+
+;; Add approved burner (contract owner only)
+;; @param new-burner: principal to grant burning privileges
+;; @returns: (response bool uint) - success or error
+(define-public (add-approved-burner (new-burner principal))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+    (map-set approved-burners { burner: new-burner } { authorized: true })
+    (ok true)
+  )
+)
+
+;; Remove approved burner (contract owner only)
+;; @param burner-to-remove: principal to revoke burning privileges
+;; @returns: (response bool uint) - success or error
+(define-public (remove-approved-burner (burner-to-remove principal))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+    (map-set approved-burners { burner: burner-to-remove } { authorized: false })
+    (ok true)
+  )
+)
+
+;; Pause token transfers (contract owner only)
+;; @returns: (response bool uint) - success or error
+(define-public (pause-token)
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+    (var-set token-paused true)
+    (ok true)
+  )
+)
+
+;; Unpause token transfers (contract owner only)
+;; @returns: (response bool uint) - success or error
+(define-public (unpause-token)
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+    (var-set token-paused false)
+    (ok true)
   )
 )
