@@ -1,0 +1,83 @@
+
+# Clarinet
+/.clarinet
+/deployments
+clarinet-deployments/
+**/settings/Mainnet.toml
+**/settings/Testnet.toml
+settings/Devnet.toml.bak
+settings/Testnet.toml.bak
+settings/Mainnet.toml.bak
+.cache/**
+history.txt
+costs-reports.json
+
+# Node.js
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.npm
+.pnpm-debug.log*
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+
+# Environment variables
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+
+# IDE and Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+lerna-debug.log*
+coverage/
+*.lcov
+*.info
+
+# Security
+*.key
+*.pem
+*.p12
+*.crt
+*.csr
+**/secrets.json
+private.key
+wallet.json
+
+# Test artifacts
+test-results/
+coverage/
+
+# Backup files
+*.backup
+*.bak
+*.orig
+
+# Temporary folders
+tmp/
+temp/
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
