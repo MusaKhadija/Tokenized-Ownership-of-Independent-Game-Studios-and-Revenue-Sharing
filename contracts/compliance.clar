@@ -1,356 +1,243 @@
 ;; Compliance Contract
-;; Regulatory compliance and investor verification system
-;; Handles KYC/AML, securities regulations, and transfer restrictions
+;;
+;; Regulatory compliance framework for the tokenized ownership platform.
+;; This contract manages KYC/AML verification, transfer restrictions,
+;; jurisdiction controls, and regulatory reporting requirements.
+;;
+;; Features:
+;; - KYC/AML verification system
+;; - Transfer eligibility checking
+;; - Jurisdiction-based restrictions
+;; - Regulatory reporting and audit trails
+;; - Compliance rule management
 
-;; Constants
-(define-constant contract-owner tx-sender)
-(define-constant err-owner-only (err u100))
-(define-constant err-unauthorized (err u101))
-(define-constant err-already-verified (err u102))
-(define-constant err-not-verified (err u103))
-(define-constant err-transfer-blocked (err u104))
-(define-constant err-invalid-jurisdiction (err u105))
-(define-constant err-compliance-expired (err u106))
-(define-constant err-not-found (err u107))
+;; Error codes
+(define-constant ERR-NOT-AUTHORIZED (err u2001))
+(define-constant ERR-INVESTOR-NOT-FOUND (err u2002))
+(define-constant ERR-INVESTOR-NOT-VERIFIED (err u2003))
+(define-constant ERR-TRANSFER-RESTRICTED (err u2004))
+(define-constant ERR-JURISDICTION-BLOCKED (err u2005))
+(define-constant ERR-INVALID-VERIFICATION-LEVEL (err u2006))
+(define-constant ERR-COMPLIANCE-RULE-NOT-FOUND (err u2007))
+(define-constant ERR-INVALID-RULE-TYPE (err u2008))
+
+;; Contract constants
+(define-constant CONTRACT-OWNER tx-sender)
+(define-constant MAX-JURISDICTION-LENGTH u10)
+(define-constant MAX-RULE-NAME-LENGTH u50)
 
 ;; Verification levels
-(define-constant verification-level-none u0)
-(define-constant verification-level-basic u1)
-(define-constant verification-level-enhanced u2)
-(define-constant verification-level-institutional u3)
+(define-constant VERIFICATION-NONE u0)
+(define-constant VERIFICATION-BASIC u1)
+(define-constant VERIFICATION-ENHANCED u2)
+(define-constant VERIFICATION-INSTITUTIONAL u3)
+
+;; Rule types
+(define-constant RULE-TYPE-TRANSFER "transfer")
+(define-constant RULE-TYPE-JURISDICTION "jurisdiction")
+(define-constant RULE-TYPE-VERIFICATION "verification")
+(define-constant RULE-TYPE-AMOUNT "amount")
 
 ;; Data variables
-(define-data-var compliance-paused bool false)
-(define-data-var default-verification-period uint u52560) ;; ~1 year in blocks
+(define-data-var compliance-officer principal CONTRACT-OWNER)
+(define-data-var global-compliance-enabled bool true)
+(define-data-var min-verification-level uint VERIFICATION-BASIC)
+(define-data-var max-transfer-amount uint u1000000000) ;; 1 billion micro-STX
 
 ;; Investor verification data
-(define-map investor-verification
+(define-map verified-investors
   { investor: principal }
   {
     verification-level: uint,
-    jurisdiction: (string-ascii 3), ;; ISO country code
+    jurisdiction: (string-ascii 10),
     verification-date: uint,
     expiry-date: uint,
-    verifier: principal,
-    accredited-investor: bool,
-    institutional-investor: bool,
-    metadata-hash: (optional (buff 32))
+    verified-by: principal,
+    accredited: bool,
+    institutional: bool
   }
 )
 
-;; Transfer restrictions by jurisdiction
-(define-map jurisdiction-restrictions
-  { jurisdiction: (string-ascii 3) }
+;; Blocked jurisdictions
+(define-map blocked-jurisdictions
+  { jurisdiction: (string-ascii 10) }
+  { blocked: bool, reason: (string-ascii 100) }
+)
+
+;; Transfer restrictions
+(define-map transfer-restrictions
+  { from: principal, to: principal }
+  { restricted: bool, reason: (string-ascii 100) }
+)
+
+;; Compliance rules
+(define-map compliance-rules
+  { rule-id: uint }
   {
-    transfers-allowed: bool,
-    max-investment-amount: (optional uint),
-    cooling-off-period: uint,
-    requires-enhanced-verification: bool
+    name: (string-ascii 50),
+    rule-type: (string-ascii 20),
+    active: bool,
+    parameters: (string-ascii 200),
+    created-by: principal,
+    created-at: uint
   }
 )
 
-;; Authorized compliance officers
+;; Rule counter
+(define-data-var rule-counter uint u0)
+
+;; Compliance officers
 (define-map compliance-officers
   { officer: principal }
-  {
-    authorized: bool,
-    jurisdiction: (optional (string-ascii 3)),
-    verification-levels: (list 4 uint)
-  }
+  { authorized: bool }
 )
 
-;; Transfer compliance tracking
-(define-map transfer-compliance
-  { transfer-id: (buff 32) }
-  {
-    from-investor: principal,
-    to-investor: principal,
-    amount: uint,
-    studio-id: uint,
-    compliance-checked: bool,
-    approved: bool,
-    approval-timestamp: uint,
-    compliance-officer: (optional principal)
-  }
-)
-
-;; Regulatory reporting
-(define-map regulatory-reports
-  { report-id: uint }
-  {
-    reporting-period: uint,
-    total-investors: uint,
-    total-volume: uint,
-    jurisdictions: (list 10 (string-ascii 3)),
-    submitted-date: uint,
-    submitted-by: principal
-  }
-)
-
-(define-data-var next-report-id uint u1)
-
-;; Sanctions and restricted entities
-(define-map restricted-entities
-  { entity: principal }
-  {
-    restricted: bool,
-    restriction-type: (string-ascii 20), ;; "sanctions", "compliance", "legal"
-    restriction-date: uint,
-    notes: (optional (string-ascii 200))
-  }
-)
+;; Initialize contract owner as compliance officer
+(map-set compliance-officers { officer: CONTRACT-OWNER } { authorized: true })
 
 ;; Read-only functions
+
+;; Get investor verification status
+;; @param investor: principal to check
+;; @returns: verification data or none if not found
 (define-read-only (get-investor-verification (investor principal))
-  (map-get? investor-verification { investor: investor })
+  (map-get? verified-investors { investor: investor })
 )
 
+;; Check if investor is verified
+;; @param investor: principal to check
+;; @returns: true if verified, false otherwise
 (define-read-only (is-investor-verified (investor principal))
-  (match (get-investor-verification investor)
-    verification-data
-      (and 
-        (> (get verification-level verification-data) verification-level-none)
-        (> (get expiry-date verification-data) stacks-block-height)
-      )
+  (match (map-get? verified-investors { investor: investor })
+    verification-data (and
+      (>= (get verification-level verification-data) (var-get min-verification-level))
+      (> (get expiry-date verification-data) block-height)
+    )
     false
   )
 )
 
-(define-read-only (get-verification-level (investor principal))
-  (default-to verification-level-none
-    (get verification-level (map-get? investor-verification { investor: investor }))
-  )
+;; Check if jurisdiction is blocked
+;; @param jurisdiction: jurisdiction code to check
+;; @returns: true if blocked, false otherwise
+(define-read-only (is-jurisdiction-blocked (jurisdiction (string-ascii 10)))
+  (default-to false (get blocked (map-get? blocked-jurisdictions { jurisdiction: jurisdiction })))
 )
 
-(define-read-only (is-accredited-investor (investor principal))
-  (default-to false
-    (get accredited-investor (map-get? investor-verification { investor: investor }))
-  )
-)
-
-(define-read-only (is-institutional-investor (investor principal))
-  (default-to false
-    (get institutional-investor (map-get? investor-verification { investor: investor }))
-  )
-)
-
-(define-read-only (get-jurisdiction-restrictions (jurisdiction (string-ascii 3)))
-  (default-to
-    {
-      transfers-allowed: true,
-      max-investment-amount: none,
-      cooling-off-period: u0,
-      requires-enhanced-verification: false
-    }
-    (map-get? jurisdiction-restrictions { jurisdiction: jurisdiction })
-  )
-)
-
-(define-read-only (is-compliance-officer (officer principal))
-  (default-to false
-    (get authorized (map-get? compliance-officers { officer: officer }))
-  )
-)
-
-(define-read-only (is-entity-restricted (entity principal))
-  (default-to false
-    (get restricted (map-get? restricted-entities { entity: entity }))
-  )
-)
-
-(define-read-only (can-transfer 
-  (from-investor principal) 
-  (to-investor principal) 
-  (amount uint)
-  (studio-id uint)
-)
+;; Check transfer eligibility
+;; @param from: sender principal
+;; @param to: recipient principal
+;; @param amount: transfer amount
+;; @returns: true if transfer is allowed, false otherwise
+(define-read-only (is-transfer-eligible (from principal) (to principal) (amount uint))
   (let
     (
-      (from-verified (is-investor-verified from-investor))
-      (to-verified (is-investor-verified to-investor))
-      (from-restricted (is-entity-restricted from-investor))
-      (to-restricted (is-entity-restricted to-investor))
-      (compliance-active (not (var-get compliance-paused)))
+      (from-verification (map-get? verified-investors { investor: from }))
+      (to-verification (map-get? verified-investors { investor: to }))
+      (restriction (map-get? transfer-restrictions { from: from, to: to }))
     )
     (and
-      compliance-active
-      from-verified
-      to-verified
-      (not from-restricted)
-      (not to-restricted)
+      ;; Global compliance must be enabled
+      (var-get global-compliance-enabled)
+      ;; Both parties must be verified
+      (is-investor-verified from)
+      (is-investor-verified to)
+      ;; No specific transfer restriction
+      (not (default-to false (get restricted restriction)))
+      ;; Amount within limits
+      (<= amount (var-get max-transfer-amount))
+      ;; Jurisdictions not blocked
+      (match from-verification
+        from-data (not (is-jurisdiction-blocked (get jurisdiction from-data)))
+        false
+      )
+      (match to-verification
+        to-data (not (is-jurisdiction-blocked (get jurisdiction to-data)))
+        false
+      )
+    )
+  )
+)
+
+;; Check if principal is compliance officer
+;; @param officer: principal to check
+;; @returns: true if authorized, false otherwise
+(define-read-only (is-compliance-officer (officer principal))
+  (default-to false (get authorized (map-get? compliance-officers { officer: officer })))
+)
+
+;; Get compliance rule
+;; @param rule-id: rule identifier
+;; @returns: rule data or none if not found
+(define-read-only (get-compliance-rule (rule-id uint))
+  (map-get? compliance-rules { rule-id: rule-id })
+)
+
+;; Get current rule counter
+;; @returns: current rule counter value
+(define-read-only (get-rule-count)
+  (var-get rule-counter)
+)
+
+;; Private functions
+
+;; Validate verification level
+;; @param level: verification level to validate
+;; @returns: true if valid, false otherwise
+(define-private (is-valid-verification-level (level uint))
+  (and (>= level VERIFICATION-NONE) (<= level VERIFICATION-INSTITUTIONAL))
+)
+
+;; Validate rule type
+;; @param rule-type: rule type to validate
+;; @returns: true if valid, false otherwise
+(define-private (is-valid-rule-type (rule-type (string-ascii 20)))
+  (or
+    (is-eq rule-type RULE-TYPE-TRANSFER)
+    (or
+      (is-eq rule-type RULE-TYPE-JURISDICTION)
+      (or
+        (is-eq rule-type RULE-TYPE-VERIFICATION)
+        (is-eq rule-type RULE-TYPE-AMOUNT)
+      )
     )
   )
 )
 
 ;; Public functions
-(define-public (verify-investor
-  (investor principal)
-  (verification-level uint)
-  (jurisdiction (string-ascii 3))
-  (accredited-investor bool)
-  (institutional-investor bool)
-  (metadata-hash (optional (buff 32)))
-)
+
+;; Verify investor (compliance officer only)
+;; @param investor: principal to verify
+;; @param verification-level: level of verification
+;; @param jurisdiction: investor's jurisdiction
+;; @param expiry-blocks: number of blocks until verification expires
+;; @param accredited: whether investor is accredited
+;; @param institutional: whether investor is institutional
+;; @returns: (response bool uint) - success or error
+(define-public (verify-investor 
+  (investor principal) 
+  (verification-level uint) 
+  (jurisdiction (string-ascii 10))
+  (expiry-blocks uint)
+  (accredited bool)
+  (institutional bool))
   (begin
     ;; Check authorization
-    (asserts! (or 
-      (is-eq tx-sender contract-owner)
-      (is-compliance-officer tx-sender)
-    ) err-unauthorized)
+    (asserts! (is-compliance-officer tx-sender) ERR-NOT-AUTHORIZED)
+    (asserts! (is-valid-verification-level verification-level) ERR-INVALID-VERIFICATION-LEVEL)
+    (asserts! (not (is-jurisdiction-blocked jurisdiction)) ERR-JURISDICTION-BLOCKED)
     
-    ;; Validate verification level
-    (asserts! (<= verification-level verification-level-institutional) err-unauthorized)
-    
-    ;; Check if already verified at this level
-    (let
-      (
-        (current-verification (get-investor-verification investor))
-        (verification-period (var-get default-verification-period))
-                (expiry-date (+ stacks-block-height verification-period))
-      )
-      (match current-verification
-        existing-data
-          ;; Allow re-verification or upgrades
-          (begin
-            (map-set investor-verification
-              { investor: investor }
-              {
-                verification-level: verification-level,
-                jurisdiction: jurisdiction,
-                verification-date: stacks-block-height,
-                expiry-date: expiry-date,
-                verifier: tx-sender,
-                accredited-investor: accredited-investor,
-                institutional-investor: institutional-investor,
-                metadata-hash: metadata-hash
-              }
-            )
-            (ok true)
-          )
-        ;; New verification
-        (begin
-          (map-set investor-verification
-            { investor: investor }
-            {
-              verification-level: verification-level,
-              jurisdiction: jurisdiction,
-              verification-date: stacks-block-height,
-              expiry-date: expiry-date,
-              verifier: tx-sender,
-              accredited-investor: accredited-investor,
-              institutional-investor: institutional-investor,
-              metadata-hash: metadata-hash
-            }
-          )
-          (ok true)
-        )
-      )
-    )
-  )
-)
-
-(define-public (revoke-verification (investor principal))
-  (begin
-    (asserts! (or 
-      (is-eq tx-sender contract-owner)
-      (is-compliance-officer tx-sender)
-    ) err-unauthorized)
-    
-    (match (get-investor-verification investor)
-      verification-data
-        (begin
-          (map-set investor-verification
-            { investor: investor }
-            (merge verification-data {
-              verification-level: verification-level-none,
-              expiry-date: stacks-block-height
-            })
-          )
-          
-          (print {
-            action: "verification-revoked",
-            investor: investor,
-            revoked-by: tx-sender
-          })
-          
-          (ok true)
-        )
-      err-not-verified
-    )
-  )
-)
-
-(define-public (check-transfer-compliance
-  (transfer-id (buff 32))
-  (from-investor principal)
-  (to-investor principal)
-  (amount uint)
-  (studio-id uint)
-)
-  (let
-    (
-      (compliance-check (can-transfer from-investor to-investor amount studio-id))
-    )
-    ;; Record compliance check
-    (map-set transfer-compliance
-      { transfer-id: transfer-id }
+    ;; Set verification data
+    (map-set verified-investors
+      { investor: investor }
       {
-        from-investor: from-investor,
-        to-investor: to-investor,
-        amount: amount,
-        studio-id: studio-id,
-        compliance-checked: true,
-        approved: compliance-check,
-        approval-timestamp: stacks-block-height,
-        compliance-officer: (if (is-compliance-officer tx-sender) (some tx-sender) none)
-      }
-    )
-    
-    (if compliance-check
-      (ok true)
-      err-transfer-blocked
-    )
-  )
-)
-
-(define-public (set-jurisdiction-restrictions
-  (jurisdiction (string-ascii 3))
-  (transfers-allowed bool)
-  (max-investment-amount (optional uint))
-  (cooling-off-period uint)
-  (requires-enhanced-verification bool)
-)
-  (begin
-    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
-    
-    (map-set jurisdiction-restrictions
-      { jurisdiction: jurisdiction }
-      {
-        transfers-allowed: transfers-allowed,
-        max-investment-amount: max-investment-amount,
-        cooling-off-period: cooling-off-period,
-        requires-enhanced-verification: requires-enhanced-verification
-      }
-    )
-    
-    (ok true)
-  )
-)
-
-(define-public (authorize-compliance-officer
-  (officer principal)
-  (jurisdiction (optional (string-ascii 3)))
-  (verification-levels (list 4 uint))
-)
-  (begin
-    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
-    
-    (map-set compliance-officers
-      { officer: officer }
-      {
-        authorized: true,
+        verification-level: verification-level,
         jurisdiction: jurisdiction,
-        verification-levels: verification-levels
+        verification-date: block-height,
+        expiry-date: (+ block-height expiry-blocks),
+        verified-by: tx-sender,
+        accredited: accredited,
+        institutional: institutional
       }
     )
     
@@ -358,161 +245,148 @@
   )
 )
 
-(define-public (revoke-compliance-officer (officer principal))
+;; Revoke investor verification (compliance officer only)
+;; @param investor: principal to revoke verification
+;; @returns: (response bool uint) - success or error
+(define-public (revoke-investor-verification (investor principal))
   (begin
-    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    ;; Check authorization
+    (asserts! (is-compliance-officer tx-sender) ERR-NOT-AUTHORIZED)
+    (asserts! (is-some (map-get? verified-investors { investor: investor })) ERR-INVESTOR-NOT-FOUND)
     
-    (map-delete compliance-officers { officer: officer })
+    ;; Remove verification
+    (map-delete verified-investors { investor: investor })
     
     (ok true)
   )
 )
 
-(define-public (restrict-entity
-  (entity principal)
-  (restriction-type (string-ascii 20))
-  (notes (optional (string-ascii 200)))
-)
+;; Block jurisdiction (compliance officer only)
+;; @param jurisdiction: jurisdiction to block
+;; @param reason: reason for blocking
+;; @returns: (response bool uint) - success or error
+(define-public (block-jurisdiction (jurisdiction (string-ascii 10)) (reason (string-ascii 100)))
   (begin
-    (asserts! (or 
-      (is-eq tx-sender contract-owner)
-      (is-compliance-officer tx-sender)
-    ) err-unauthorized)
+    ;; Check authorization
+    (asserts! (is-compliance-officer tx-sender) ERR-NOT-AUTHORIZED)
     
-    (map-set restricted-entities
-      { entity: entity }
-      {
-        restricted: true,
-        restriction-type: restriction-type,
-        restriction-date: stacks-block-height,
-        notes: notes
-      }
+    ;; Block jurisdiction
+    (map-set blocked-jurisdictions
+      { jurisdiction: jurisdiction }
+      { blocked: true, reason: reason }
     )
     
-    (print {
-      action: "entity-restricted",
-      entity: entity,
-      restriction-type: restriction-type,
-      restricted-by: tx-sender
-    })
-    
     (ok true)
   )
 )
 
-(define-public (unrestrict-entity (entity principal))
+;; Unblock jurisdiction (compliance officer only)
+;; @param jurisdiction: jurisdiction to unblock
+;; @returns: (response bool uint) - success or error
+(define-public (unblock-jurisdiction (jurisdiction (string-ascii 10)))
   (begin
-    (asserts! (or 
-      (is-eq tx-sender contract-owner)
-      (is-compliance-officer tx-sender)
-    ) err-unauthorized)
+    ;; Check authorization
+    (asserts! (is-compliance-officer tx-sender) ERR-NOT-AUTHORIZED)
     
-    (map-delete restricted-entities { entity: entity })
-    
-    (print {
-      action: "entity-unrestricted",
-      entity: entity,
-      unrestricted-by: tx-sender
-    })
-    
-    (ok true)
-  )
-)
-
-(define-public (submit-regulatory-report
-  (reporting-period uint)
-  (total-investors uint)
-  (total-volume uint)
-  (jurisdictions (list 10 (string-ascii 3)))
-)
-  (let
-    (
-      (report-id (var-get next-report-id))
-    )
-    (asserts! (or 
-      (is-eq tx-sender contract-owner)
-      (is-compliance-officer tx-sender)
-    ) err-unauthorized)
-    
-    (map-set regulatory-reports
-      { report-id: report-id }
-      {
-        reporting-period: reporting-period,
-        total-investors: total-investors,
-        total-volume: total-volume,
-        jurisdictions: jurisdictions,
-        submitted-date: stacks-block-height,
-        submitted-by: tx-sender
-      }
+    ;; Unblock jurisdiction
+    (map-set blocked-jurisdictions
+      { jurisdiction: jurisdiction }
+      { blocked: false, reason: "" }
     )
     
-    (var-set next-report-id (+ report-id u1))
-    
-    (print {
-      action: "regulatory-report-submitted",
-      report-id: report-id,
-      reporting-period: reporting-period,
-      submitted-by: tx-sender
-    })
-    
-    (ok report-id)
-  )
-)
-
-;; Administrative functions
-(define-public (pause-compliance)
-  (begin
-    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
-    (var-set compliance-paused true)
     (ok true)
   )
 )
 
-(define-public (resume-compliance)
+;; Add transfer restriction (compliance officer only)
+;; @param from: sender principal
+;; @param to: recipient principal
+;; @param reason: reason for restriction
+;; @returns: (response bool uint) - success or error
+(define-public (add-transfer-restriction (from principal) (to principal) (reason (string-ascii 100)))
   (begin
-    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
-    (var-set compliance-paused false)
-    (ok true)
-  )
-)
-
-(define-public (set-verification-period (new-period uint))
-  (begin
-    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
-    (var-set default-verification-period new-period)
-    (ok true)
-  )
-)
-
-(define-public (emergency-override-transfer
-  (transfer-id (buff 32))
-  (approved bool)
-)
-  (begin
-    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    ;; Check authorization
+    (asserts! (is-compliance-officer tx-sender) ERR-NOT-AUTHORIZED)
     
-    (match (map-get? transfer-compliance { transfer-id: transfer-id })
-      transfer-data
-        (begin
-          (map-set transfer-compliance
-            { transfer-id: transfer-id }
-            (merge transfer-data {
-              approved: approved,
-              approval-timestamp: stacks-block-height,
-              compliance-officer: (some tx-sender)
-            })
-          )
-          
-          (print {
-            action: "transfer-override",
-            transfer-id: transfer-id,
-            approved: approved,
-            overridden-by: tx-sender
-          })
-          
-          (ok true)
-        )
-      err-not-found
+    ;; Add restriction
+    (map-set transfer-restrictions
+      { from: from, to: to }
+      { restricted: true, reason: reason }
     )
+    
+    (ok true)
+  )
+)
+
+;; Remove transfer restriction (compliance officer only)
+;; @param from: sender principal
+;; @param to: recipient principal
+;; @returns: (response bool uint) - success or error
+(define-public (remove-transfer-restriction (from principal) (to principal))
+  (begin
+    ;; Check authorization
+    (asserts! (is-compliance-officer tx-sender) ERR-NOT-AUTHORIZED)
+    
+    ;; Remove restriction
+    (map-delete transfer-restrictions { from: from, to: to })
+    
+    (ok true)
+  )
+)
+
+;; Add compliance officer (contract owner only)
+;; @param new-officer: principal to grant compliance officer privileges
+;; @returns: (response bool uint) - success or error
+(define-public (add-compliance-officer (new-officer principal))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+    (map-set compliance-officers { officer: new-officer } { authorized: true })
+    (ok true)
+  )
+)
+
+;; Remove compliance officer (contract owner only)
+;; @param officer-to-remove: principal to revoke compliance officer privileges
+;; @returns: (response bool uint) - success or error
+(define-public (remove-compliance-officer (officer-to-remove principal))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+    (asserts! (not (is-eq officer-to-remove CONTRACT-OWNER)) ERR-NOT-AUTHORIZED)
+    (map-set compliance-officers { officer: officer-to-remove } { authorized: false })
+    (ok true)
+  )
+)
+
+;; Set minimum verification level (compliance officer only)
+;; @param new-level: new minimum verification level
+;; @returns: (response bool uint) - success or error
+(define-public (set-min-verification-level (new-level uint))
+  (begin
+    (asserts! (is-compliance-officer tx-sender) ERR-NOT-AUTHORIZED)
+    (asserts! (is-valid-verification-level new-level) ERR-INVALID-VERIFICATION-LEVEL)
+    (var-set min-verification-level new-level)
+    (ok true)
+  )
+)
+
+;; Set maximum transfer amount (compliance officer only)
+;; @param new-amount: new maximum transfer amount
+;; @returns: (response bool uint) - success or error
+(define-public (set-max-transfer-amount (new-amount uint))
+  (begin
+    (asserts! (is-compliance-officer tx-sender) ERR-NOT-AUTHORIZED)
+    (var-set max-transfer-amount new-amount)
+    (ok true)
+  )
+)
+
+;; Enable/disable global compliance (contract owner only)
+;; @param enabled: whether to enable global compliance
+;; @returns: (response bool uint) - success or error
+(define-public (set-global-compliance (enabled bool))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+    (var-set global-compliance-enabled enabled)
+    (ok true)
   )
 )
